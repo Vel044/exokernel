@@ -10,19 +10,46 @@
 
 ### 1. 安装依赖
 
-先安装 [rustup](https://rustup.rs/)，再按宿主系统选择一组命令。
+**Windows 10 / 11（WSL 2 + Ubuntu 24.04）**
+
+构建脚本使用 Bash，测试脚本会在 `/tmp` 创建启动盘。Windows 用户可在 WSL 2 中运行整套流程。已有 Ubuntu 24.04 的 WSL 2 环境可直接打开 Ubuntu 终端，跳到下方的依赖安装步骤。
+
+首次安装时，以管理员身份打开 **PowerShell**，按 [微软 WSL 安装指南](https://learn.microsoft.com/zh-cn/windows/wsl/install) 执行以下命令，并按提示重启。
+
+```powershell
+wsl --install -d Ubuntu-24.04
+```
+
+重启后在 **PowerShell** 中检查 Ubuntu 的 `VERSION` 列为 `2`，再进入 Ubuntu。首次启动时按提示创建 Linux 用户名和密码。
+
+```powershell
+wsl -l -v
+wsl -d Ubuntu-24.04
+```
+
+从这里开始，Windows 用户的所有命令都在 **Ubuntu 终端**中执行。建议在 [WSL 的 Linux 主目录](https://learn.microsoft.com/zh-cn/windows/wsl/filesystems) 下克隆仓库。Rust、LLVM 和 QEMU 都安装在 Ubuntu 内。
+
+**Windows（WSL 2）和 Ubuntu 24.04 共用步骤**
+
+```bash
+cd ~
+sudo apt update
+sudo apt install git curl ca-certificates build-essential python3 qemu-system-arm qemu-efi-aarch64 llvm
+```
+
+如果 Ubuntu 内尚未安装 [rustup](https://rust-lang.org/tools/install/)，运行以下命令并选择默认安装选项。完成后继续第 2 步。
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
 
 **macOS（Apple Silicon，Homebrew）**
 
+先安装 [rustup](https://rustup.rs/)，再安装以下依赖。
+
 ```bash
 brew install git python qemu llvm
-```
-
-**Ubuntu 24.04（参考配置）**
-
-```bash
-sudo apt update
-sudo apt install git build-essential python3 qemu-system-arm qemu-efi-aarch64 llvm
 ```
 
 ### 2. 获取源码并配置 Rust
@@ -46,7 +73,7 @@ rustup target add --toolchain nightly aarch64-unknown-none
 python3 scripts/test_dtb_handoff.py --cases system
 ```
 
-**Ubuntu** 使用 [qemu-efi-aarch64 提供的固件](https://packages.ubuntu.com/noble-updates/all/qemu-efi-aarch64/filelist)。
+**Windows（WSL 2）和 Ubuntu 24.04** 在 Ubuntu 终端中使用 [qemu-efi-aarch64 提供的固件](https://packages.ubuntu.com/noble-updates/all/qemu-efi-aarch64/filelist)。脚本默认使用 TCG 软件模拟 AArch64，无需 KVM。
 
 ```bash
 python3 scripts/test_dtb_handoff.py --cases system \
@@ -55,6 +82,8 @@ python3 scripts/test_dtb_handoff.py --cases system \
 ```
 
 看到 **`PASS system`** 表示自检通过，脚本会自动关闭 QEMU。首次编译可能需要几分钟，运行时没有图形窗口。`REPORT=` 后是本次报告目录，可在其中查看 `system/build.log`（编译）、`system/qemu.log`（模拟器）和 `system/serial.log`（内核与 libOS 输出）。
+
+若串口日志仍在输出但脚本提示「等待场景成功退出」超时，可在 `--cases system` 后加上 `--timeout 300` 重试。以上流程已在 macOS 上实测，Windows（WSL 2）和 Ubuntu 步骤待实机验证。
 
 ## 目录与职责
 
