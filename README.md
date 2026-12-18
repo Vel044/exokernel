@@ -4,6 +4,58 @@
 
 **第一次参与驱动迁移工作，请先读 [驱动协作入口](docs/驱动移植/README.md)。** Linux → IR 自动化目前是待开展的协作方向；仓库中的 Rust 驱动适配代码是目标侧参考，不是自动翻译 Linux 驱动的产物。
 
+## 快速开始：用 QEMU 启动 Exokernel
+
+第一次运行建议选 `system-smoke`。脚本会编译内核和 libOS，创建临时启动盘，在 QEMU 中启动 AArch64 系统并检查串口输出。全程无需连接机器人、准备模型或手动创建 `esp.img`。
+
+### 1. 安装依赖
+
+先安装 [rustup](https://rustup.rs/)，再按宿主系统选择一组命令。
+
+**macOS（Apple Silicon，Homebrew）**
+
+```bash
+brew install git python qemu llvm
+```
+
+**Ubuntu 24.04（参考配置）**
+
+```bash
+sudo apt update
+sudo apt install git build-essential python3 qemu-system-arm qemu-efi-aarch64 llvm
+```
+
+### 2. 获取源码并配置 Rust
+
+已有源码可跳过前两行，在仓库根目录执行其余命令。内核用 stable 编译为 UEFI 程序，libOS 由 `libos/rust-toolchain.toml` 选择 nightly。
+
+```bash
+git clone https://github.com/Vel044/exokernel.git
+cd exokernel
+rustup toolchain install stable nightly
+rustup override set stable
+rustup target add --toolchain stable aarch64-unknown-uefi
+rustup target add --toolchain nightly aarch64-unknown-none
+```
+
+### 3. 启动并检查结果
+
+**macOS** 默认从 `/opt/homebrew/share/qemu/` 读取固件。
+
+```bash
+python3 scripts/test_dtb_handoff.py --cases system
+```
+
+**Ubuntu** 使用 [qemu-efi-aarch64 提供的固件](https://packages.ubuntu.com/noble-updates/all/qemu-efi-aarch64/filelist)。
+
+```bash
+python3 scripts/test_dtb_handoff.py --cases system \
+  --code /usr/share/AAVMF/AAVMF_CODE.fd \
+  --vars /usr/share/AAVMF/AAVMF_VARS.fd
+```
+
+看到 **`PASS system`** 表示自检通过，脚本会自动关闭 QEMU。首次编译可能需要几分钟，运行时没有图形窗口。`REPORT=` 后是本次报告目录，可在其中查看 `system/build.log`（编译）、`system/qemu.log`（模拟器）和 `system/serial.log`（内核与 libOS 输出）。
+
 ## 目录与职责
 
 | 目录 | 内容 | 初次协作是否需要 |
@@ -32,25 +84,14 @@
 详情见 [启动交接与内存说明](docs/Stack和Heap和Userbootinfo.md#2当前的userbootinfo)。
 已有 UserBootInfo SVG/PPT 为 v12 讲解材料，设备字段图与当前 ABI 不同。
 
-## 最小构建与运行
+## 手动构建与串口交互（macOS）
 
 ACT 运行时及所需 ACL 微内核源码已包含在 `vendor/rutorch/`，构建不再依赖相邻
 `rutorch` 仓库。快照来源和摘要记录在 `vendor/rutorch/manifest.json`，可用
 `python3 scripts/sync_rutorch_runtime.py --verify` 检查。模型、数据盘、EFI/ELF、
 编译日志和测试生成物不纳入 Git；实际 ACT 测试仍需另行准备模型与观测数据。
 
-以下启动步骤面向 **macOS + Homebrew**。Linux/Windows 开发者可安装 AArch64 QEMU、Rust 目标和 UEFI 固件，按相同 QEMU virt 平台理解代码；宿主启动脚本、启动盘处理和固件路径需自行调整。`qemu/run.sh` 使用 macOS 的 `hdiutil`，不能保证跨宿主原样运行，本次交接不做适配。Pi5 路径见 `build_pi5.sh`，本导读不宣称完成了真机验收。
-
-先安装 Rust/rustup，再准备工具和目标：
-
-```bash
-brew install qemu llvm mtools
-rustup toolchain install stable nightly
-rustup target add --toolchain stable aarch64-unknown-uefi
-rustup target add --toolchain nightly aarch64-unknown-none
-```
-
-`libos/rust-toolchain.toml` 当前使用浮动 nightly；复现实验应记录 `rustc +stable -Vv`、`rustc +nightly -Vv` 和 `qemu-system-aarch64 --version`。默认构建场景是 scservo，首次接触请显式选无外设场景：
+完成上面的环境配置后，如需实时查看串口输出，可用 `qemu/run.sh`。它依赖 macOS 的 `hdiutil`，并会自动调用 `build.sh`。默认场景是 `scservo`，请显式指定无外设场景。只想编译时可单独执行以下命令。
 
 ```bash
 LIBOS_APP=system-smoke bash build.sh
@@ -58,9 +99,10 @@ LIBOS_APP=system-smoke bash build.sh
 
 构建先产生 `libos/libos.elf`，再将其嵌入 `target/aarch64-unknown-uefi/debug/BOOTAA64.efi`。这两个文件是生成物，不需要从其他开发者处复制。
 
-第一次运行前创建 FAT 启动盘（只在文件不存在时执行）：
+首次交互运行前安装 `mtools` 并创建 FAT 启动盘。已有启动盘会保留。
 
 ```bash
+brew install mtools
 if [ ! -e qemu/esp.img ]; then
   mkfile -n 64m qemu/esp.img
   mformat -i qemu/esp.img -F ::
@@ -69,7 +111,7 @@ fi
 LIBOS_APP=system-smoke QEMU_USB_MODE=none QEMU_SUDO=0 bash qemu/run.sh
 ```
 
-先检查 `qemu/config.sh` 的 EDK2 固件路径是否匹配本机；当前默认路径是 Apple Silicon Homebrew 的 `/opt/homebrew/share/qemu/`。启动盘缺失、固件路径错误与驱动错误应分别定位。
+看到 `[libos] Robot thread integration passed` 和 `[exo] EL0 exit code=0x0000000000000000` 后，按 Ctrl+C 退出 QEMU。若提示找不到固件，请检查 `qemu/config.sh` 的 EDK2 路径。
 
 UART 接口演示：
 
@@ -81,6 +123,8 @@ LIBOS_APP=uart-echo QEMU_USB_MODE=none QEMU_SUDO=0 bash qemu/run.sh
 
 
 ## 回归验证
+
+项目使用浮动 nightly，复现实验时请记录 `rustc +stable -Vv`、`rustc +nightly -Vv` 和 `qemu-system-aarch64 --version`。Pi 5 构建入口见 `build_pi5.sh`。
 
 2026-10-20 验证：19 个受支持场景编译、IDE 检查、12 个宿主单元测试、9 组 QEMU
 运行测试，以及 portable/ACL 各 5 组 ACT 正确性测试通过（共比较 6000 个动作值）。
