@@ -14,17 +14,12 @@ static mut UART_BASE: u64 = 0;
 
 /// 初始化运行时 UART MMIO 基址。
 ///
-/// base 来自可信平台配置的物理地址。当前 EL1 打开 MMU 前是物理地址直接访问;
-/// 打开 MMU 后 kmain 会给同一物理地址做 identity Device 映射, 所以这里仍可用。
+/// base 是可信平台配置中的物理地址。init_el1_memory 为该地址建立 Device 类型的
+/// 恒等映射，使 PL011 在 EL1 切换页表后仍能通过相同的地址访问。
 pub fn init(base: u64) {
     unsafe {
         UART_BASE = base;
     }
-}
-
-/// 返回当前 UART 基址。未初始化时返回 0。
-pub fn base() -> u64 {
-    unsafe { UART_BASE }
 }
 
 /// 发一个字符到串口

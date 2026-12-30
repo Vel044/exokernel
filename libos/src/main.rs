@@ -48,15 +48,16 @@ pub(crate) use runtime::logger;
 // AArch64 调用约定下，第一个参数位于 x0；这里收到 UserBootInfo 的 EL0 VA。
 // 返回类型 `!` 表示 libOS 不会返回 EL1，只会运行或通过 SYS_EXIT 退出。
 pub extern "C" fn _start(boot_info_va: u64) -> ! {
+    if boot_info_va != exo_abi::USER_BOOT_INFO_VA {
+        runtime::puts(b"[libos] invalid UserBootInfo address\r\n");
+        runtime::exit(0x101);
+    }
     // SAFETY: EL1 已把该只读页面映射到当前 EL0 地址空间，并保证其布局与
     // exo_abi::UserBootInfo 一致；这里把数值虚拟地址转换成只读 Rust 引用。
     let info: &exo_abi::UserBootInfo = unsafe { &*(boot_info_va as *const exo_abi::UserBootInfo) };
 
     // magic 防止把任意页面误认成 BootInfo，version 防止 EL1/EL0 ABI 不匹配。
-    if info.magic != exo_abi::USER_BOOT_INFO_MAGIC
-        || info.version != exo_abi::USER_BOOT_INFO_VERSION
-        || info.size as usize != core::mem::size_of::<exo_abi::UserBootInfo>()
-    {
+    if !info.is_valid() {
         // 此时 UART MMIO 尚未初始化，puts 会通过 SYS_PUTS 请求 EL1 输出。
         runtime::puts(b"[libos] invalid UserBootInfo\r\n");
         // 把启动 ABI 错误码交给 EL1；该 syscall 不返回。
@@ -84,16 +85,22 @@ pub extern "C" fn _start(boot_info_va: u64) -> ! {
         });
     unsafe { runtime::init_heap(heap_mapping.as_ptr(), heap_mapping.len()) };
 
-    // `_start`不再了解具体场景或设备组合。所有可执行路径都从这个稳定边界
-    // 进入，由apps模块校验并分发唯一的编译期场景。
-    // DTB 只读页面属于启动交接；在 EL0 解析设备，再把稳定地址交给应用线程。
-    if info.dtb_va != exo_abi::USER_DTB_VA || info.dtb_size < 40
-        || info.dtb_size > exo_abi::USER_DTB_MAX_SIZE {
-        runtime::puts(b"[libos] invalid DTB handoff\r\n");
+    // v14 在主信息页后放一个 FDT 块。先检查长度，再解引用扩展区第一页。
+    let header_len = exo_abi::USER_BOOT_INFO_HEADER_SIZE;
+    if !(header_len + 40..=header_len + exo_abi::USER_DTB_MAX_SIZE).contains(&info.extraLen) {
+        runtime::puts(b"[libos] invalid boot extension length\r\n");
         runtime::exit(0x105);
     }
-    // SAFETY: 已校验固定 VA 和窗口长度，EL1 保证整段映射只读且在任务期间保留。
-    let dtb = unsafe { core::slice::from_raw_parts(info.dtb_va as *const u8, info.dtb_size as usize) };
+    // EL1 保证第一页对齐且只读，块头和 DTB 前 8 字节都位于该页。
+    let block = exo_abi::USER_BOOT_INFO_EXTRA_VA as *const exo_abi::UserBootInfoHeader;
+    let fdt = (exo_abi::USER_BOOT_INFO_EXTRA_VA + header_len) as *const u8;
+    let (header, prefix) = unsafe { (&*block, core::slice::from_raw_parts(fdt, 8)) };
+    let Some(dtb_size) = header.fdt_size(info.extraLen, prefix) else {
+        runtime::puts(b"[libos] invalid DTB handoff\r\n");
+        runtime::exit(0x105);
+    };
+    // 校验通过后才读取其余页。EL1 将副本只读映射到任务退出，驱动只解析树本身。
+    let dtb = unsafe { core::slice::from_raw_parts(fdt, dtb_size) };
     #[cfg(feature = "linux-driver-api")]
     linux_api::exo::initialize(dtb, info.cpu_count);
     let devices = drivers::dtb::discover(dtb, info.cpu_count).unwrap_or_else(|_| {

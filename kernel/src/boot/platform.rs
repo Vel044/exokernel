@@ -1,6 +1,6 @@
 //! EL2 启动阶段的平台差异。
 //!
-//! 这里只选择完整 DTB 的交接来源和早期诊断地址；EL1 的最小启动与授权
+//! 这里只选择完整 DTB 的交接来源；EL1 的最小启动与授权
 //! 清单位于 resource/resources.rs，设备发现统一由 EL0 完成。
 
 #[cfg(all(feature = "qemu", feature = "pi5"))]
@@ -17,7 +17,3 @@ pub static FALLBACK_DTB: Option<&[u8]> =
 
 #[cfg(feature = "pi5")]
 pub static FALLBACK_DTB: Option<&[u8]> = None;
-
-/// 仅供 Pi5 EL2 -> EL1 bring-up trampoline 使用的诊断地址。
-#[cfg(feature = "pi5")]
-pub const EARLY_DEBUG_UART_BASE: u64 = 0x107d_001000;

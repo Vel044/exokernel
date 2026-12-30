@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -121,11 +122,42 @@ def run_case(args, output, name, app, accel='tcg', usb=False, hub=False, acpi_of
             text = serial.read_bytes()
             if b'full DTB parsed in EL0' not in text:
                 raise RuntimeError('没有完成用户态DTB解析')
+            # 独立检查入口模式、临时与正式根、定时器及用户启动参数，避免只凭退出码误判。
+            def field(label):
+                found = re.search(re.escape(label.encode()) + rb'(0x[0-9a-fA-F]+)', text)
+                if not found:
+                    raise RuntimeError(f'缺少启动记录 {label}')
+                return int(found.group(1), 16)
+
+            mode = field('EL1 boot_mode=')
+            temporary = field('init_idmap=')
+            formal = field('EL1 stage-1 root=')
+            if (mode & 0xffffffff) != (0xe11 if accel == 'hvf' else 0xe12):
+                raise RuntimeError(f'入口模式异常 {mode:#x}')
+            if not temporary or not formal or temporary == formal or (temporary | formal) & 4095:
+                raise RuntimeError('临时根与正式根地址异常')
+            if field('Generic Timer PPI=') != (27 if accel == 'hvf' else 30):
+                raise RuntimeError('未按启动模式选择定时器')
+            if field('SMP online mask=') != 15 or field(', x0=') != 0x40200000:
+                raise RuntimeError('四核上线或初始用户参数异常')
+            if b'LoadedImage range differs' in text or b'panicked at' in text:
+                raise RuntimeError('镜像范围校验或启动断言失败')
+            if app == 'uart-echo' and field(' va=') != 0x40410000:
+                raise RuntimeError('UART 未使用新版地址')
+            if connection is None:
+                source_pa = field('final DTB for EL0: pa=')  # 源树必须按页对齐。
+                match = re.search(rb'final DTB for EL0: pa=0x[0-9a-f]+ size=(0x[0-9a-f]+)', text)
+                if source_pa & 4095 or not match:
+                    raise RuntimeError('DTB 地址或长度异常')
+                pages = 1 + (int(match.group(1), 16) + 16 + 4095) // 4096
+                if field('UserBootInfo reclaimed pages=') != pages:
+                    raise RuntimeError('启动信息页和扩展区回收页数异常')
             # ACPI关闭时固件必须实际提供DTB，不能误把快照回退当作固件路径成功。
             if acpi_off and b'DTB source: firmware' not in text:
                 raise RuntimeError('ACPI关闭但没有走固件DTB交接路径')
             source = 'firmware' if b'DTB source: firmware' in text else 'embedded QEMU'
             result = dict(case=name, app=app, accel=accel, dtb_source=source, passed=True,
+                          boot_mode=hex(mode), init_idmap=hex(temporary), final_root=hex(formal),
                           seconds=round(time.monotonic() - started, 2))
             print(f'PASS {name}', flush=True)
             return result

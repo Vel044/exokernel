@@ -3,7 +3,7 @@
 //! EL1 外核管理 stage-1 页表, 同时约束 EL0 libOS 能访问哪些 VA。
 //!
 //! ARMv8 4KB granule 页表结构:
-//!   虚拟地址 VA[47:0] 分 3 级翻译:
+//!   虚拟地址 VA[38:0] 分 3 级翻译:
 //!     L1: VA[38:30]  → 512 个表项, 每个覆盖 1GB
 //!     L2: VA[29:21]  → 512 个表项, 每个覆盖 2MB
 //!     L3: VA[20:12]  → 512 个表项, 每个映射一个 4KB 页
@@ -37,19 +37,22 @@ pub const AP_RW_EL1: u64 = 0 << 6; // EL1 可读写, EL0 不可访问
 pub const AP_RW_EL0: u64 = 1 << 6; // EL1/EL0 都可读写
 pub const AP_RO_EL0: u64 = 3 << 6; // EL1/EL0 都只读
 
+// 所有用户页按 ASID 区分，切换 VSpace 后不能继续命中上一任务的交接页、栈或设备。
+const NON_GLOBAL: u64 = 1 << 11;
+
 // ── 预设的映射标志组合 ──
 pub const MMU_KERNEL: u64 = AP_RW_EL1 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 54);
-pub const MMU_USER_RX: u64 = AP_RO_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53);
+pub const MMU_USER_RX: u64 = NON_GLOBAL | AP_RO_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53);
 pub const MMU_USER_RW: u64 =
-    AP_RW_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
+    NON_GLOBAL | AP_RW_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
 pub const MMU_USER_RO: u64 =
-    AP_RO_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
+    NON_GLOBAL | AP_RO_EL0 | (ATTR_NORMAL << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
 pub const MMU_DEV: u64 =
     AP_RW_EL1 | (ATTR_DEVICE << 2) | SH_OUTER | (1 << 10) | (1 << 53) | (1 << 54);
 pub const MMU_USER_DEV: u64 =
-    AP_RW_EL0 | (ATTR_DEVICE << 2) | SH_OUTER | (1 << 10) | (1 << 53) | (1 << 54);
+    NON_GLOBAL | AP_RW_EL0 | (ATTR_DEVICE << 2) | SH_OUTER | (1 << 10) | (1 << 53) | (1 << 54);
 pub const MMU_USER_DMA: u64 =
-    AP_RW_EL0 | (ATTR_NORMAL_NC << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
+    NON_GLOBAL | AP_RW_EL0 | (ATTR_NORMAL_NC << 2) | SH_INNER | (1 << 10) | (1 << 53) | (1 << 54);
 
 // 每个CPU记录自己当前运行线程所属的页表根。以前这里只有一个全局根，
 // 适用于单VSpace；独立进程后不能让CPU0切换页表影响CPU2的当前地址空间。
@@ -70,21 +73,7 @@ fn l2_index(va: u64) -> usize {
     ((va >> 21) & 0x1ff) as usize
 } // VA[29:21]
 
-/// 创建空页表, 返回 L1 表 (根页表) 的物理地址
-/// L1 表也是一个 4KB 物理页, 初始全零 (无效)
-pub fn create_table() -> u64 {
-    let pa = mem::alloc_page().expect("mmu: failed to alloc L1 table");
-    unsafe {
-        core::ptr::write_bytes(pa as *mut u8, 0, 4096);
-    } // 清零
-    pa
-}
-
-/// 尝试创建一个新的 L1 页表根。
-///
-/// VSpace 是可由 EL0 请求创建的对象，失败必须返回错误码，不能像启动阶段
-/// 那样 panic。因此它与启动路径使用的 `create_table` 分开，避免改变原有
-/// bring-up 路径的行为。
+/// 从可由 EL1 恒等访问的物理内存中分配一张全零的 L1 根表。
 pub fn try_create_table() -> Option<u64> {
     let pa = mem::alloc_page()?;
     unsafe {
@@ -93,61 +82,48 @@ pub fn try_create_table() -> Option<u64> {
     Some(pa)
 }
 
-pub fn map_block_2m(table_pa: u64, va: u64, pa: u64, flags: u64) {
-    unsafe {
-        let l1_ptr = table_pa as *mut u64;
-        let l1e = l1_ptr.add(l1_index(va));
-
-        if *l1e == 0 {
-            let l2_pa = mem::alloc_page().expect("mmu: failed to alloc L2 table");
-            core::ptr::write_bytes(l2_pa as *mut u8, 0, 4096);
-            *l1e = l2_pa | DESC_TABLE;
-        }
-
-        let l2_pa = *l1e & !0xfff;
-        let l2_ptr = l2_pa as *mut u64;
-        *l2_ptr.add(l2_index(va)) = (pa & !0x1f_ffff) | flags | DESC_BLOCK;
-    }
-}
-
-/// 可失败的 2MiB block 映射版本，供 EL0 请求创建 VSpace 使用。
-///
-/// 启动阶段的 `map_block_2m` 使用 `expect` 是因为页表耗尽属于不可恢复的
-/// 启动错误；运行时创建地址空间则必须把同一个条件转换为 `NO_MEMORY`，不能
-/// 让不可信的 EL0 请求直接终止整个 Kernel。
-pub fn try_map_block_2m(table_pa: u64, va: u64, pa: u64, flags: u64) -> bool {
+fn map_identity_block(table_pa: u64, va: u64, flags: u64) -> Result<(), MapError> {
+    // 安全前提：调用者独占尚未启用的根表，所有表页均可通过 PA 访问。
     unsafe {
         let l1_ptr = table_pa as *mut u64;
         let l1e = l1_ptr.add(l1_index(va));
         if *l1e == 0 {
-            let Some(l2_pa) = mem::alloc_page() else {
-                return false;
-            };
+            let l2_pa = mem::alloc_page().ok_or(MapError::NoMemory)?;
             core::ptr::write_bytes(l2_pa as *mut u8, 0, 4096);
             *l1e = l2_pa | DESC_TABLE;
         }
-        let l2_pa = *l1e & !0xfff;
-        *(l2_pa as *mut u64).add(l2_index(va)) = (pa & !0x1f_ffff) | flags | DESC_BLOCK;
+        let l2_pa = *l1e & OUTPUT_ADDRESS_MASK;
+        let l2e = (l2_pa as *mut u64).add(l2_index(va));
+        if *l2e != 0 {
+            return Err(MapError::Conflict);
+        }
+        *l2e = va | flags | DESC_BLOCK;
     }
-    true
+    Ok(())
 }
 
-pub fn map_range_2m(
+/// 精确映射 [start, end)。对齐且完整的 2 MiB 段使用 L2 block，其余用 L3 页。
+/// 只能填充未发布的页表，发生冲突或内存耗尽时由调用者释放整棵树。
+pub fn map_identity_range(
     table_pa: u64,
     start: u64,
     end: u64,
     flags: u64,
-    skip_start: u64,
-    skip_end: u64,
-) {
-    let mut va = start & !0x1f_ffff;
-    let end_aligned = (end + 0x1f_ffff) & !0x1f_ffff;
-    while va < end_aligned {
-        if !(va >= skip_start && va < skip_end) {
-            map_block_2m(table_pa, va, va, flags);
+) -> Result<(), MapError> {
+    const BLOCK_SIZE: u64 = 2 * 1024 * 1024;
+    let page_size = exo_abi::PAGE_SIZE;
+    assert!(start % page_size == 0 && end % page_size == 0 && start <= end && end <= 1 << 39);
+    let mut va = start;
+    while va < end {
+        if va % BLOCK_SIZE == 0 && end - va >= BLOCK_SIZE {
+            map_identity_block(table_pa, va, flags)?;
+            va += BLOCK_SIZE;
+        } else {
+            map_one_checked(table_pa, va, va, flags)?;
+            va += page_size;
         }
-        va += 0x20_0000;
     }
+    Ok(())
 }
 
 /// 往页表映射一个 4KB 页
@@ -460,8 +436,7 @@ pub fn flush_el1_tlb() {
 
 pub fn flush_el1_tlb_range(va: u64, pages: u64) {
     let _ = (va, pages);
-    // 当前四核共享一个VSpace且尚未分配ASID。为保证线程栈/IPC页在slot
-    // 复用时绝不命中远程核旧翻译，第一版统一广播VMALLE1IS。
+    // 用户页按 ASID 区分，回收时仍统一广播 VMALLE1IS，避免其他核命中旧翻译。
     crate::arch::aarch64::smp::shootdown_tlb();
 }
 
@@ -504,6 +479,14 @@ pub fn sync_for_exec(pa: u64, pages: u64) {
     unsafe { core::arch::asm!("dsb ish; isb", options(nostack)) };
 }
 
+// 主核临时表与辅助核正式表使用相同的页粒度和内存属性。T0SZ=25，即低 39 位、
+// 4 KiB 三级映射，内部共享、可缓存的页表遍历。IPS=5，关闭未使用的 TTBR1 遍历。
+pub(crate) const TCR_EL1: u64 = 25 | (3 << 8) | (3 << 10) | (3 << 12) | (1 << 23) | (5 << 32);
+// 索引 0 为可缓存普通内存，1 为 Device-nGnRE，2 为不可缓存普通内存。
+pub(crate) const MAIR_EL1: u64 = 0x44_04_ff;
+// 架构要求的 RES1 位和 M、C、I。对齐检查 A、SA、SA0 为零，栈本身仍按 16 字节对齐。
+pub(crate) const SCTLR_EL1: u64 = 0x30d0_1805;
+
 /// 激活 EL1 页表: 写系统寄存器, 开 MMU
 ///
 /// 写 TTBR0_EL1 (页表基址)
@@ -515,39 +498,32 @@ pub fn activate(table_pa: u64) {
     let cpu = crate::arch::aarch64::cpu::id();
     ACTIVE_TABLES[cpu.min(exo_abi::MAX_CPUS - 1)].store(table_pa, Ordering::Release);
 
-    // TTBR0_EL1: 页表物理地址
-    msr!("ttbr0_el1", table_pa);
-
-    // TCR_EL1: T0SZ=25 → 虚拟地址 39 位, 3 级翻译从 L1 开始
-    let tcr: u64 = (0b00 << 14)  // TG0=4KB granule
-                 | (25 << 0)     // T0SZ=64-39=25
-                 | (0b11 << 8)   // IRGN0=Inner WB-WA (普通内存)
-                 | (0b11 << 10)  // ORGN0=Outer WB-WA
-                 | (0b11 << 12)  // SH0=Inner Shareable
-                 | (0b101 << 32); // IPS=48-bit PA, 允许映射 4GB 以上物理地址
-    msr!("tcr_el1", tcr);
-
-    // MAIR_EL1: 定义三个属性索引
-    //   Attr[0] = 0xff (Normal Memory, Write-Back, 可缓存, 页表和普通数据用)
-    //   Attr[1] = 0x04 (Device-nGnRE, 不可缓存, MMIO 寄存器用)
-    //   Attr[2] = 0x44 (Normal Non-cacheable, DMA bring-up 用)
-    let mair: u64 = (0xff << 0) | (0x04 << 8) | (0x44 << 16);
-    msr!("mair_el1", mair);
-
-    unsafe { core::arch::asm!("dsb ish; tlbi vmalle1; dsb ish; isb") };
-
-    // SCTLR_EL1: RES1 位 + M/C/I。这里不沿用固件留下的 EL1 状态。
-    let sctlr: u64 = (1 << 0)   // M: enable MMU
-                   | (1 << 2)   // C: data cache
-                   | (1 << 11)  // RES1
-                   | (1 << 12)  // I: instruction cache
-                   | (1 << 20)  // RES1
-                   | (1 << 22)  // RES1
-                   | (1 << 23)  // RES1
-                   | (1 << 28)  // RES1
-                   | (1 << 29); // RES1
-    msr!("sctlr_el1", sctlr);
-    unsafe { core::arch::asm!("isb") };
+    let with_mmu_off = mrs!("sctlr_el1") & !1;
+    // 主核从 2 MiB 临时块切换到正式映射，辅助核直接加载正式根。先关闭翻译，
+    // 使旧的全局块翻译失效，再启用新根，避免同一 VA 同时命中两种粒度或属性。
+    // 切换区间只操作寄存器，不访问栈和全局数据，代码地址始终等于物理地址。
+    unsafe {
+        core::arch::asm!(
+            "dsb sy",
+            "msr sctlr_el1, {off}",
+            "isb",
+            "msr ttbr0_el1, {root}",
+            "msr tcr_el1, {tcr}",
+            "msr mair_el1, {mair}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb sy",
+            "isb",
+            "msr sctlr_el1, {on}",
+            "isb",
+            root = in(reg) table_pa,
+            tcr = in(reg) TCR_EL1,
+            mair = in(reg) MAIR_EL1,
+            off = in(reg) with_mmu_off,
+            on = in(reg) SCTLR_EL1,
+            options(nostack),
+        );
+    }
 }
 
 /// 在已经配置好TCR/MAIR/MMU的CPU上切换到另一个VSpace。

@@ -85,7 +85,8 @@ pub fn allocate(owner: u32, pages: u64, align_pages: u64) -> u64 {
         frames[slot].owner = u32::MAX;
         (slot, generation)
     };
-    let Some(pa) = mem::alloc_pages_aligned(pages, align_pages) else {
+    // EL0 传入的是对齐页数，经过上面的 2 的幂校验后再转换成指数。
+    let Some(pa) = mem::alloc_pages_aligned(pages, align_pages.trailing_zeros()) else {
         FRAMES.lock()[slot].owner = 0;
         return exo_abi::SYS_ERR_NO_MEMORY;
     };

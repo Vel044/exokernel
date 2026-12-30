@@ -1,15 +1,19 @@
+//! EL1 和 libOS 共用的启动与系统调用 ABI。地址常量描述用户虚拟布局，物理资源由 EL1 授权。
 #![no_std]
 
 pub const PAGE_SIZE: u64 = 4096;
 
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_BOOT_INFO_VA: u64 = 0x4020_0000;
-/// 完整 DTB 的只读、不可执行窗口；保留整段，禁止 MMIO/DMA 覆盖。
-// 放在初始线程栈顶与 DMA arena 之间的独立 2MiB 窗口，互不覆盖。
-// EDK2 的固件 DTB 常含扩展空闲区，实际 totalsize 可大于 1MiB。
-pub const USER_DTB_VA: u64 = 0x4100_0000;
+/// 扩展区紧跟整页 UserBootInfo，按 seL4 的顺序先放块头，再放 DTB。
+pub const USER_BOOT_INFO_EXTRA_VA: u64 = USER_BOOT_INFO_VA + PAGE_SIZE;
+/// 最终 DTB 上限只计算设备树本身，不含扩展头和页尾填充。
 pub const USER_DTB_MAX_SIZE: u64 = 2 * 1024 * 1024;
-pub const UART_VA: u64 = 0x4040_0000;
+pub const USER_BOOT_INFO_HEADER_SIZE: u64 = core::mem::size_of::<UserBootInfoHeader>() as u64;
+/// 初始 VSpace 保留整段地址，末端不含。仅实际交接页有只读、不可执行的 PTE。
+pub const USER_BOOT_INFO_END: u64 = USER_BOOT_INFO_EXTRA_VA
+    + (USER_BOOT_INFO_HEADER_SIZE + USER_DTB_MAX_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+pub const UART_VA: u64 = 0x4041_0000;
 pub const PCI_ECAM_VA: u64 = 0x4050_0000;
 pub const XHCI_VA: u64 = 0x4060_0000;
 /// QEMU DTB中全部virtio-mmio transport页映射到这个EL0窗口。
@@ -36,6 +40,9 @@ pub const THREAD_STACK_ARENA_END: u64 =
     THREAD_STACK_ARENA_BASE + 16 * THREAD_STACK_PAGES * PAGE_SIZE;
 pub const THREAD_IPC_BUFFER_BASE: u64 = THREAD_STACK_ARENA_END;
 pub const THREAD_IPC_BUFFER_END: u64 = THREAD_IPC_BUFFER_BASE + 16 * PAGE_SIZE;
+/// 每个 VSpace 中预留给 libOS 自建堆的虚拟地址区间，末端不含。
+pub const LIBOS_HEAP_BASE: u64 = THREAD_IPC_BUFFER_END;
+pub const LIBOS_HEAP_END: u64 = LIBOS_HEAP_BASE + 32 * 1024 * 1024;
 pub const IPC_MESSAGE_WORDS: usize = 4;
 
 pub const SYS_PUTS: u64 = 2;
@@ -88,8 +95,9 @@ pub const THREAD_TIME_SLICE_NS: u64 = 1_000_000;
 pub const IRQ_TARGET_CURRENT: u64 = u64::MAX;
 
 pub const USER_BOOT_INFO_MAGIC: u32 = 0x4558_4f42;
-// v13只传完整只读DTB和实际上线CPU数；设备目录移至libOS。
-pub const USER_BOOT_INFO_VERSION: u16 = 13;
+pub const USER_BOOT_INFO_VERSION: u16 = 14;
+/// 与 seL4 的 SEL4_BOOTINFO_HEADER_FDT 编号一致。
+pub const USER_BOOT_INFO_HEADER_FDT: u64 = 6;
 
 pub const FRAME_RIGHT_READ: u64 = 1 << 0;
 pub const FRAME_RIGHT_WRITE: u64 = 1 << 1;
@@ -175,18 +183,144 @@ impl Default for ReplyHandle {
     }
 }
 
-/// EL1 交给初始 libOS 的只读启动交接；设备目录由 EL0 自行解析 DTB。
+/// EL1 交给初始 libOS 的只读主信息页。x0 指向此结构，设备目录由 EL0 解析。
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
+#[allow(non_snake_case)] // extraLen 沿用 seL4_BootInfo 的字段名。
 pub struct UserBootInfo {
     /// 启动结构标记、ABI 版本及结构长度。
     pub magic: u32,
     pub version: u16,
     pub size: u16,
-    /// 完整 DTB 的只读 EL0 VA；不是设备寄存器 PA。
-    pub dtb_va: u64,
-    /// DTB 的有效字节数，不包含映射尾页填充。
-    pub dtb_size: u64,
-    /// Kernel 已成功拉起并参与调度的 CPU 数量。
+    /// 初始任务运行时已上线并参与调度的 CPU 数量。
     pub cpu_count: u32,
+    /// 显式补齐到 8 字节，避免复制结构时带入未初始化的填充字节。
+    pub reserved: u32,
+    /// 所有扩展块的有效字节总数，包含块头，不含主信息页和末页填充。
+    pub extraLen: u64,
+}
+
+/// ARM64 启动扩展头为两个本机字。v14 只有一个完整的 FDT 块。
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UserBootInfoHeader {
+    /// 扩展数据类型。
+    pub id: u64,
+    /// 从块头首字节到块内容末端的总长度。
+    pub len: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UserBootInfo>() == 24);
+const _: () = assert!(USER_BOOT_INFO_HEADER_SIZE == 16);
+const _: () = assert!(USER_BOOT_INFO_END <= UART_VA);
+
+impl UserBootInfo {
+    pub fn new(cpu_count: u32, extra_len: u64) -> Self {
+        Self {
+            magic: USER_BOOT_INFO_MAGIC,
+            version: USER_BOOT_INFO_VERSION,
+            size: core::mem::size_of::<Self>() as u16,
+            cpu_count,
+            reserved: 0,
+            extraLen: extra_len,
+        }
+    }
+
+    /// libOS 先验证固定主信息，再访问下一页。旧版布局不能按 v14 解读。
+    pub fn is_valid(&self) -> bool {
+        self.magic == USER_BOOT_INFO_MAGIC
+            && self.version == USER_BOOT_INFO_VERSION
+            && self.size as usize == core::mem::size_of::<Self>()
+            && self.reserved == 0
+            && (1..=MAX_CPUS as u32).contains(&self.cpu_count)
+    }
+}
+
+impl UserBootInfoHeader {
+    /// DTB 固定头占 40 字节，长度上限与 EFI 交接时的检查一致。
+    pub fn for_fdt(size: usize) -> Option<Self> {
+        if !(40..=USER_DTB_MAX_SIZE as usize).contains(&size) {
+            return None;
+        }
+        Some(Self {
+            id: USER_BOOT_INFO_HEADER_FDT,
+            len: USER_BOOT_INFO_HEADER_SIZE + size as u64,
+        })
+    }
+
+    /// 先核对块类型和两份长度，再按大端读取 DTB 的 magic 与 totalsize。
+    /// 只需读取扩展区第一页内的 8 个字节，即可确定后续可读切片的长度。
+    pub fn fdt_size(&self, extra_len: u64, prefix: &[u8]) -> Option<usize> {
+        if self.id != USER_BOOT_INFO_HEADER_FDT || self.len != extra_len {
+            return None;
+        }
+        let magic = u32::from_be_bytes(prefix.get(..4)?.try_into().ok()?);
+        let size = u32::from_be_bytes(prefix.get(4..8)?.try_into().ok()?) as usize;
+        if magic != 0xd00d_feed || Self::for_fdt(size)?.len != self.len {
+            return None;
+        }
+        Some(size)
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    fn prefix(size: u32) -> [u8; 8] {
+        let mut bytes = [0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 0];
+        bytes[4..].copy_from_slice(&size.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn user_boot_info_layout() {
+        let mut info = UserBootInfo::new(4, 16 + 8100);
+        assert!(info.is_valid());
+        assert_eq!(info.version, 14);
+        assert_eq!(info.size, 24);
+        assert_eq!(core::mem::offset_of!(UserBootInfo, extraLen), 16);
+        assert_eq!(USER_BOOT_INFO_EXTRA_VA, 0x4020_1000);
+        assert_eq!(USER_BOOT_INFO_END, 0x4040_2000);
+        assert_eq!(UART_VA, 0x4041_0000);
+        info.version = 13;
+        assert!(!info.is_valid());
+        info.version = 14;
+        info.size -= 1;
+        assert!(!info.is_valid());
+    }
+
+    #[test]
+    fn fdt_page_boundaries() {
+        for (size, pages) in [(40, 1), (4080, 1), (4081, 2), (8100, 2), (2 << 20, 513)] {
+            let header = UserBootInfoHeader::for_fdt(size).unwrap();
+            assert_eq!(header.id, 6);
+            assert_eq!(header.len, size as u64 + 16);
+            assert_eq!(header.len.div_ceil(PAGE_SIZE), pages);
+            assert_eq!(
+                header.fdt_size(header.len, &prefix(size as u32)),
+                Some(size)
+            );
+        }
+        assert!(UserBootInfoHeader::for_fdt(39).is_none());
+        assert!(UserBootInfoHeader::for_fdt((2 << 20) + 1).is_none());
+        assert!(UserBootInfoHeader::for_fdt(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn reject_inconsistent_or_truncated_fdt() {
+        let header = UserBootInfoHeader::for_fdt(8100).unwrap();
+        let mut bytes = prefix(8100);
+        let other = UserBootInfoHeader { id: 0, ..header };
+        assert!(other.fdt_size(header.len, &bytes).is_none());
+        assert!(header.fdt_size(header.len + 1, &bytes).is_none());
+        assert!(header.fdt_size(header.len, &bytes[..7]).is_none());
+        assert!(header.fdt_size(header.len, &prefix(8101)).is_none());
+        for len in [0, 15, 16, 55, u64::MAX] {
+            let bad = UserBootInfoHeader { len, ..header };
+            assert!(bad.fdt_size(len, &bytes).is_none());
+        }
+        bytes[0] = 0;
+        assert!(header.fdt_size(header.len, &bytes).is_none());
+    }
 }

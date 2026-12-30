@@ -40,6 +40,7 @@ impl IrqGrant {
     pub const EMPTY: Self = Self { intid: 0, flags: 0 };
 }
 
+/// 任务拥有的连续物理页及其在初始 VSpace 中的映射，退出时按实际页数回收。
 #[derive(Clone, Copy)]
 pub struct OwnedPages {
     pub va: u64,
@@ -107,7 +108,11 @@ struct TaskResources {
     owned: [OwnedPages; MAX_OWNED_MAPPINGS],
     owned_count: usize,
     stack_pa: u64,
+    /// 子进程也能触发 SYS_EXIT，启动页始终属于初始 VSpace。
+    initial_root: u64,
+    /// 首个 libOS 独占的主信息页和 FDT 扩展副本，不包含固件的源树。
     boot_info_pa: u64,
+    boot_info_extra: OwnedPages,
     mmio: [UserMapping; MAX_MMIO_MAPPINGS],
     mmio_count: usize,
     dma: [DmaMapping; MAX_DMA_MAPPINGS],
@@ -126,7 +131,9 @@ static mut CURRENT: TaskResources = TaskResources {
     owned: [OwnedPages::EMPTY; MAX_OWNED_MAPPINGS],
     owned_count: 0,
     stack_pa: 0,
+    initial_root: 0,
     boot_info_pa: 0,
+    boot_info_extra: OwnedPages::EMPTY,
     mmio: [UserMapping::EMPTY; MAX_MMIO_MAPPINGS],
     mmio_count: 0,
     dma: [DmaMapping::EMPTY; MAX_DMA_MAPPINGS],
@@ -162,6 +169,7 @@ pub fn install(
     segments: &[OwnedPages],
     stack_pa: u64,
     boot_info_pa: u64,
+    boot_info_extra: OwnedPages,
     mmio_grants: &[MmioGrant],
     irq_grants: &[IrqGrant],
 ) {
@@ -176,7 +184,9 @@ pub fn install(
             owned: [OwnedPages::EMPTY; MAX_OWNED_MAPPINGS],
             owned_count: 0,
             stack_pa,
+            initial_root: mmu::active_table(),
             boot_info_pa,
+            boot_info_extra,
             mmio: [UserMapping::EMPTY; MAX_MMIO_MAPPINGS],
             mmio_count: 0,
             dma: [DmaMapping::EMPTY; MAX_DMA_MAPPINGS],
@@ -272,7 +282,10 @@ pub fn range_available(va: u64, pages: u64) -> bool {
     if pages == 0 {
         return false;
     }
-    let Some(end) = va.checked_add(pages * 4096) else {
+    let Some(end) = pages
+        .checked_mul(exo_abi::PAGE_SIZE)
+        .and_then(|bytes| va.checked_add(bytes))
+    else {
         return false;
     };
     if va < exo_abi::USER_BASE || end > exo_abi::USER_WINDOW_END {
@@ -295,8 +308,8 @@ pub fn range_available(va: u64, pages: u64) -> bool {
             }
             index += 1;
         }
-        if overlaps(exo_abi::USER_DTB_VA, exo_abi::USER_DTB_MAX_SIZE / 4096)
-            || overlaps(USER_BOOT_INFO_VA, 1)
+        // MMIO、DMA 都不能占用启动保留区，包括本次未建立 PTE 的扩展尾部。
+        if (va < exo_abi::USER_BOOT_INFO_END && end > USER_BOOT_INFO_VA)
             || overlaps(USER_HEAP_BASE, USER_HEAP_SIZE / 4096)
             || overlaps(USER_STACK_TOP - USER_STACK_PAGES * 4096, USER_STACK_PAGES)
         {
@@ -537,6 +550,8 @@ pub fn exit_current(code: u64) -> ! {
 
         cleanup_irqs();
 
+        // 触发退出的线程可能来自子 VSpace。初始 ELF、栈和启动信息都属于初始根。
+        let initial = CURRENT.initial_root;
         let root = mmu::active_table();
         let owner = current_owner();
 
@@ -550,23 +565,35 @@ pub fn exit_current(code: u64) -> ! {
 
         // 线程栈和 IPC Buffer 属于线程对象，先撤销并回收，随后再清理
         // 任务级的 ELF、heap、Frame、MMIO、DMA 和其他设备资源。
-        crate::thread::cleanup_all(root);
+        crate::thread::cleanup_all(initial);
 
         // 先撤销所有用户映射。此时 CPU 已因 SVC 位于 EL1，不再从 EL0 页面取指。
         crate::vspace::cleanup_owner(owner, root);
         let mut owned_index = 0usize;
         while owned_index < CURRENT.owned_count {
             let mapping = CURRENT.owned[owned_index];
-            mmu::unmap(root, mapping.va, mapping.pages);
+            mmu::unmap(initial, mapping.va, mapping.pages);
             owned_index += 1;
         }
         mmu::unmap(
-            root,
+            initial,
             USER_STACK_TOP - USER_STACK_PAGES * 4096,
             USER_STACK_PAGES,
         );
-        mmu::unmap(root, USER_BOOT_INFO_VA, 1);
-        mmu::unmap(root, exo_abi::USER_DTB_VA, exo_abi::USER_DTB_MAX_SIZE / 4096);
+        // 逐页核对初始 VSpace 的映射与登记时的物理页，避免误撤销触发退出的子进程映射。
+        let extra = CURRENT.boot_info_extra;
+        assert!(mmu::unmap_matching(
+            initial,
+            USER_BOOT_INFO_VA,
+            CURRENT.boot_info_pa,
+            1
+        ));
+        assert!(mmu::unmap_matching(
+            initial,
+            extra.va,
+            extra.pa,
+            extra.pages
+        ));
 
         let mut i = 0;
         while i < CURRENT.mmio_count {
@@ -597,7 +624,17 @@ pub fn exit_current(code: u64) -> ! {
             owned_index += 1;
         }
         mem::free_pages(CURRENT.stack_pa, USER_STACK_PAGES);
+        let before_boot_cleanup = mem::free_pages_total();
         mem::free_page(CURRENT.boot_info_pa);
+        mem::free_pages(extra.pa, extra.pages);
+        // 其余核均已停驻，回收增量必须等于一页主信息加本次扩展页数。
+        let reclaimed = mem::free_pages_total() - before_boot_cleanup;
+        assert_eq!(reclaimed, 1 + extra.pages);
+        uart::puts("[exo] UserBootInfo reclaimed pages=");
+        uart::hex(reclaimed);
+        uart::puts("\r\n");
+        CURRENT.boot_info_pa = 0;
+        CURRENT.boot_info_extra = OwnedPages::EMPTY;
         i = 0;
         while i < CURRENT.dma_count {
             let mapping = CURRENT.dma[i];

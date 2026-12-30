@@ -131,7 +131,9 @@ pub fn boot_secondaries(
     USE_VIRTUAL_TIMER.store(use_hvc as usize, Ordering::Release);
     let mut stack_cpu = 1usize;
     while stack_cpu < topology.count {
-        let Some(stack_pa) = crate::mem::alloc_pages_aligned(STACK_PAGES, STACK_PAGES) else {
+        let Some(stack_pa) =
+            crate::mem::alloc_pages_aligned(STACK_PAGES, STACK_PAGES.trailing_zeros())
+        else {
             return false;
         };
         // 清零不是CPU运行所必需，但可避免新栈暴露上一任物理页的残留内容，

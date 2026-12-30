@@ -1,57 +1,130 @@
-//! UEFI 向 EL0 移交完整 DTB，只读取容器头的长度，不解析节点或设备属性。
-//!
-//! 在 EBS 前复制到页对齐的 LoaderData，尾页清零；这批页属于启动交接，
-//! 不进入 Conventional RAM 分配池。EL1 将其映射为 EL0 只读、不可执行。
+//! UEFI 启动交接。EBS 前生成独立 DTB，在 /chosen 中登记系统表并预留内存图字段。
+//! EBS 期间只原地更新固定长度字段，EL1 根据 DTB 读取内存图信息。
+//! DTB 源树使用页对齐的 LoaderData，EL0 只读映射另行分配的副本。
 
-use super::boot_info::BootInfo;
-use uefi::boot::{allocate_pages, AllocateType, MemoryType};
+mod fdt;
+pub use fdt::EfiMemoryMap;
 
-pub fn copy_dtb(info: &mut BootInfo, firmware_pa: u64) -> Result<(), &'static str> {
-    let fallback = super::platform::FALLBACK_DTB;
+use uefi::boot::{allocate_pages, free_pages, AllocateType, MemoryType};
+
+const _: () = assert!(fdt::MAX_FDT_SIZE as u64 == exo_abi::USER_DTB_MAX_SIZE);
+const FDT_GUID: uefi::Guid = uefi::guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
+
+/// 检查来自固件或交接方的指针头部，返回有界总长度。
+///
+/// 安全前提：调用者确保地址至少指向可读的 8 字节；返回后继续使用完整切片时，
+/// 调用者还须保证头部声明长度在当前地址空间可读且直到使用完毕不会被并发修改。
+unsafe fn checked_size(addr: u64, limit: usize) -> Result<usize, &'static str> {
+    if addr == 0 || addr > usize::MAX as u64 {
+        return Err("invalid FDT address");
+    }
+    addr.checked_add(8).ok_or("FDT address overflow")?;
+    let p = addr as *const u8;
+    let mut header = [0u8; 8];
+    for (i, b) in header.iter_mut().enumerate() {
+        // 固件可能交付未对齐地址，避免宽读。
+        *b = unsafe { core::ptr::read_volatile(p.add(i)) };
+    }
+    if u32::from_be_bytes(header[..4].try_into().unwrap()) != 0xd00d_feed {
+        return Err("invalid FDT magic");
+    }
+    let n = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+    if !(40..=limit).contains(&n) || addr.checked_add(n as u64).is_none() || n > isize::MAX as usize
+    {
+        return Err("invalid FDT length");
+    }
+    Ok(n)
+}
+
+/// EBS 前向 UEFI 申请独占 LoaderData，生成携带系统表地址的紧凑设备树。
+/// 保留固件 FDT_GUID 优先、QEMU 内嵌 DTB 兜底的原有选择和日志。
+pub fn allocate_new_fdt(systab: u64) -> Result<u64, &'static str> {
+    let firmware_pa = uefi::system::with_config_table(|entries| {
+        entries
+            .iter()
+            .rfind(|entry| entry.guid == FDT_GUID)
+            .map_or(0, |entry| entry.address as u64)
+    });
+    uefi::println!(
+        "[exo] DTB source: {}",
+        if firmware_pa == 0 {
+            "embedded QEMU"
+        } else {
+            "firmware"
+        }
+    );
     let bytes = if firmware_pa != 0 {
-        // SAFETY: 地址来自可信固件 FDT_GUID；UEFI 在 EBS 前保证头部可读。
-        // 只按字节读取，避免固件关闭 MMU 时出现未对齐访问。
-        let mut header = [0u8; 8];
-        for (index, byte) in header.iter_mut().enumerate() {
-            *byte = unsafe { core::ptr::read_volatile((firmware_pa as *const u8).add(index)) };
-        }
-        if u32::from_be_bytes(header[..4].try_into().unwrap()) != 0xd00d_feed {
-            return Err("invalid FDT magic");
-        }
-        let size = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+        // 安全前提：固件配置表 FDT_GUID 指向固件提供且在 EBS 前有效的完整 FDT。
+        // 原始树可能带有大段尾部预留，2 MiB 上限只约束压紧后的最终树。
+        let size = unsafe { checked_size(firmware_pa, u32::MAX as usize)? };
         uefi::println!("[exo] firmware DTB bytes={}", size);
-        if size < 40 || size > exo_abi::USER_DTB_MAX_SIZE as usize {
-            return Err("invalid FDT length");
-        }
-        firmware_pa
-            .checked_add(size as u64)
-            .ok_or("FDT address overflow")?;
-        // SAFETY: 有效固件 FDT 由 totalsize 描述；上面限定了交接最大长度。
         unsafe { core::slice::from_raw_parts(firmware_pa as *const u8, size) }
     } else {
-        fallback.ok_or("firmware DTB required on this platform")?
+        super::platform::FALLBACK_DTB.ok_or("firmware DTB required on this platform")?
     };
-    if bytes.len() < 40 || bytes.len() > exo_abi::USER_DTB_MAX_SIZE as usize {
-        return Err("DTB exceeds EL0 window");
-    }
-    let pages = bytes.len().div_ceil(exo_abi::PAGE_SIZE as usize);
+    let pages = fdt::MAX_FDT_SIZE.div_ceil(exo_abi::PAGE_SIZE as usize);
     let target = allocate_pages(
         AllocateType::MaxAddress(0xffff_ffff),
         MemoryType::LOADER_DATA,
         pages,
     )
     .map_err(|_| "no LoaderData for DTB")?;
-    // SAFETY: UEFI 刚分配了独占连续页，不与源 blob 重叠；清零包括尾页，
-    // 防止只读映射暴露同页的其他固件数据。逐字节 volatile 兼容早期内存属性。
-    for index in 0..pages * exo_abi::PAGE_SIZE as usize {
-        let value = if index < bytes.len() {
-            unsafe { core::ptr::read_volatile(bytes.as_ptr().add(index)) }
-        } else {
-            0
-        };
-        unsafe { core::ptr::write_volatile(target.as_ptr().add(index), value) };
+    // 安全前提：新分配的独占连续页与固件树或静态内嵌树不重叠，页数由上式界定。
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(target.as_ptr(), pages * exo_abi::PAGE_SIZE as usize)
+    };
+    // 清零全部页，避免映射尾页时暴露上次分配者的数据。
+    for b in out.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) }
     }
-    info.dtb = target.as_ptr() as u64;
-    info.dtb_size = bytes.len() as u64;
-    Ok(())
+    match fdt::update_fdt(bytes, out, systab) {
+        Ok(len) => {
+            uefi::println!(
+                "[exo] DTB handoff: {} bytes, device discovery runs in EL0",
+                len
+            );
+            Ok(target.as_ptr() as u64)
+        }
+        Err(e) => {
+            // 失败发生在 EBS 前，页仍由 UEFI 所有，释放本次完整分配。
+            let _ = unsafe { free_pages(target, pages) };
+            Err(e)
+        }
+    }
+}
+
+/// 仅限第一次 EBS 尝试前撤销交接，地址必须是 allocate_new_fdt 成功返回的独占分配。
+pub unsafe fn free_fdt(addr: u64) {
+    let pages = fdt::MAX_FDT_SIZE.div_ceil(exo_abi::PAGE_SIZE as usize);
+    if let Some(target) = core::ptr::NonNull::new(addr as *mut u8) {
+        let _ = unsafe { free_pages(target, pages) };
+    }
+}
+
+/// 在固定 /chosen 属性上覆盖最终 UEFI 内存图信息，可在 EBS 重试时再次调用。
+/// 不分配、不记录日志，也不调用固件服务。
+///
+/// # 安全
+/// `fdt_addr` 指向独占、可写且与其他活动引用不重叠的完整 DTB，直到调用结束有效。
+pub unsafe fn update_fdt_memmap(
+    fdt_addr: u64,
+    map_addr: u64,
+    map_size: usize,
+    desc_size: usize,
+    desc_ver: u32,
+) -> Result<(), &'static str> {
+    let n = unsafe { checked_size(fdt_addr, fdt::MAX_FDT_SIZE)? };
+    // 安全前提由调用方保证；头部长度已检查且符合用户态 DTB 窗口上限。
+    let bytes = unsafe { core::slice::from_raw_parts_mut(fdt_addr as *mut u8, n) };
+    fdt::update(bytes, map_addr, map_size, desc_size, desc_ver)
+}
+
+/// EL1 解析交接 DTB 中的系统表和四项内存图元数据，返回 DTB 总长度。
+///
+/// # 安全
+/// `fdt_addr` 指向完整、可读且在调用期间不会并发修改的 DTB。
+pub unsafe fn read_fdt(fdt_addr: u64) -> Result<(usize, EfiMemoryMap), &'static str> {
+    let n = unsafe { checked_size(fdt_addr, fdt::MAX_FDT_SIZE)? };
+    let bytes = unsafe { core::slice::from_raw_parts(fdt_addr as *const u8, n) };
+    fdt::read(bytes)
 }

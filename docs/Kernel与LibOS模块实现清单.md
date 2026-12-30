@@ -9,19 +9,21 @@
 实现位置：`abi/src/lib.rs`
 
 - 定义 syscall 编号和 AArch64 寄存器调用约定。
-- ABI v13 的 `UserBootInfo` 仅包含完整只读 DTB 的 VA/长度、CPU 数及版本头。
+- ABI v14 的 `UserBootInfo` 主信息页包含版本头、CPU 数和扩展区长度；下一页起是 FDT 扩展块头与完整 DTB。
 - `DeviceInfo`、`DeviceResource` 和 PCI 描述类型在 `libos/src/drivers/platform.rs`，属于用户态设备目录。
-- ABI version 8包含`cpu_count`、独立`VSpaceHandle`和目标VSpace线程创建参数；当前QEMU和Pi5目标要求4个逻辑CPU上线。
-- 定义 BootInfo、UART、ECAM、xHCI BAR、heap、stack、DMA arena和Frame arena的固定EL0 VA。
+- ABI 包含 `cpu_count`、独立 `VSpaceHandle` 和目标 VSpace 线程创建参数；当前 QEMU 和 Pi5 目标要求 4 个逻辑 CPU 上线。
+- 定义 UserBootInfo 主信息页和扩展区、UART、ECAM、xHCI BAR、heap、stack、DMA arena 和 Frame arena 的固定 EL0 VA。
 - 使用 `magic + version + size` 校验 EL1 与 EL0 的 ABI。
 
 ## EL1 Kernel 功能
 
 ### 1. 启动（UEFI）
 
-实现位置：`kernel/src/main.rs`、`kernel/src/kmain.rs`、`kernel/src/boot/boot_info.rs`
+实现位置：`kernel/src/boot/efi.rs`、`kernel/src/boot/head.S`、`kernel/src/boot/head.rs`、`kernel/src/init/main.rs`
 
-- 接收 UEFI/EL2 提供的内存图和 DTB 地址。
+- UEFI 入口准备 DTB 和最终内存图，在 `/chosen` 登记 UEFI 系统表地址及内存图元数据，退出启动服务。
+- `efi_enter_kernel` 将 DTB 物理地址放在 `x0`，以 `x1` 至 `x3` 为零进入 `primary_entry`。启动汇编保存参数、建立临时恒等映射并初始化异常级，随后进入 EL1。
+- EL1 从 DTB 读取内存图元数据，映射并遍历独立的 UEFI 描述符数组，建立物理页池和正式页表。
 - 从平台配置取得 CPU MPIDR，通过 PSCI 拉起 CPU1..3，并等待 online mask 为 `0xf`。
 - 初始化 EL1 栈、异常向量、物理内存和 stage-1 页表。
 - 加载 `libos.elf`。
@@ -33,8 +35,8 @@
 实现位置：`kernel/src/boot/handoff.rs`、`kernel/src/resource/resources.rs`；
 设备解析位于 `libos/src/drivers/dtb.rs`、`pci_host.rs`。
 
-- UEFI 入口只检查 DTB 容器魔数/长度并复制完整 blob，不解析设备节点。
-- EL1 只读映射完整 DTB；GIC、Timer、CPU 及资源授权来自 QEMU/Pi5 平台配置。
+- UEFI 入口选择固件 DTB 或平台内嵌回退树，校验并生成副本，在 `/chosen` 写入系统表地址、内存图地址、大小和描述符信息。内存图数组保留在独立缓冲区。
+- EL1 读取交接元数据，将完整 DTB 复制到初始任务的 FDT 扩展区，并将主信息页和实际扩展页映射为 EL0 只读、不可执行。GIC、Timer、CPU 及资源授权来自 QEMU/Pi5 平台配置。
 - EL0 校验 DTB，解析 `reg`、`ranges`、`interrupts`、PCI windows 和 INTx 路由。
 - EL0 生成 `DeviceInfo`，应用、UART、xHCI、virtio 驱动从该目录取得设备描述。
 - 设备描述与权限独立：MMIO 映射及 IRQ 绑定仍逐项检查内核的平台 grant。
@@ -98,7 +100,7 @@ SYS_DEVICE_RELEASE(device_handle)
 
 实现位置：`kernel/src/resource/protect.rs`、`kernel/src/object/task.rs`、`kernel/src/interrupt/gic.rs`
 
-- 保存 DTB 生成的平台 MMIO grant 和 IRQ grant；MMIO、IRQ、DMA 仍是分开的资源类型。
+- 保存可信平台配置提供的 MMIO grant 和 IRQ grant；MMIO、IRQ、DMA 仍是分开的资源类型。
 - 当前任务只允许映射自己的 grant，不能仅凭 DTB 中的地址伪造资源请求。
 - 保存当前任务拥有的 ELF、BootInfo、stack、MMIO、DMA 和 IRQ 状态；heap 不再由任务记账，改由 EL0 以普通 Frame 自建。
 - `SYS_MAP_MMIO` 检查完整页对齐后的 PA 范围和用户 VA 重叠；`SYS_IRQ_BIND` 按 DTB flags 配置 level/edge。
@@ -329,7 +331,7 @@ IRQ必须绑定到有效Notification且badge非零，不再提供直接在系统
 实现位置：`libos/src/main.rs`、`libos/src/runtime/mod.rs`
 
 - 从`x0`读取并校验`UserBootInfo`。
-- 初始化 heap 后解析完整 DTB，构建并共享用户态 `DeviceInfo`。
+- 校验 FDT 扩展后解析完整 DTB，构建并共享用户态 `DeviceInfo`。
 - 通过`FRAME_ALLOC`+`FRAME_MAP`自建固定用户态heap，并初始化global allocator。
 - 封装所有AArch64 SVC接口。
 - UART接管前`runtime::puts`使用`SYS_PUTS`，接管后直接写PL011 MMIO。

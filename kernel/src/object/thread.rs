@@ -764,16 +764,18 @@ pub fn cleanup_all(root: u64) {
         while slot < MAX_THREADS {
             let thread = THREADS[slot];
             if thread.owner != 0 {
+                // 使用线程登记的实际根。仅未单独登记时回退到初始根，物理地址大小与归属无关。
+                let thread_root = if thread.vspace_root != 0 { thread.vspace_root } else { root };
                 if thread.stack_pages != 0 {
                     mmu::unmap(
-                        thread.vspace_root.max(root),
+                        thread_root,
                         thread.stack_va,
                         thread.stack_pages,
                     );
                     mem::free_pages(thread.stack_pa, thread.stack_pages);
                 }
                 if thread.ipc_pa != 0 {
-                    mmu::unmap(thread.vspace_root.max(root), thread.ipc_va, 1);
+                    mmu::unmap(thread_root, thread.ipc_va, 1);
                     mem::free_page(thread.ipc_pa);
                 }
                 crate::vspace::remove_thread(thread.vspace_handle);

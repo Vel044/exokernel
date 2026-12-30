@@ -1,8 +1,7 @@
 //! EL切换、异常入口和系统调用分发。
 //!
-//! 当前启动链:
-//!   EL2 boot shim -> enter_el1_kernel() -> EL1 外核
-//!   EL1 外核      -> enter_el0()        -> EL0 libOS
+//! 主核启动由 boot/head.S 处理。EL1 初始化完成后从这里进入 EL0，
+//! 通过异常向量处理后续 SVC、IRQ 与同步异常。
 //!
 //! xHCI驱动涉及的保护边界：
 //!
@@ -56,126 +55,14 @@ impl TrapFrame {
 const _: () = assert!(core::mem::offset_of!(TrapFrame, q) == 272);
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 784);
 
-/// EL2 boot shim 进入 EL1 外核。
-pub fn enter_el1_kernel(entry_pc: u64, stack_top: u64, boot_info_ptr: u64, next_pc: u64) -> ! {
-    let old_hcr = mrs!("hcr_el2");
-    let old_sctlr_el1 = mrs!("sctlr_el1");
-    let old_sctlr_el2 = mrs!("sctlr_el2");
-
-    uart::puts("[exo] pre-eret HCR_EL2=");
-    uart::hex(old_hcr);
-    uart::puts(" SCTLR_EL1=");
-    uart::hex(old_sctlr_el1);
-    uart::puts(" SCTLR_EL2=");
-    uart::hex(old_sctlr_el2);
-    uart::puts("\r\n");
-
-    // 保留固件已经设置的 HCR_EL2 位, 但进入普通 EL1 前必须清 TGE。
-    //
-    // RW  (bit31) = 1: EL1 是 AArch64。
-    // TGE (bit27) = 1: traps general exceptions, 不适合这里正常 eret 到 EL1。
-    // IMO/FMO/AMO (bits 4/3/5) = 1: 把物理 IRQ/FIQ/SError 路由到 EL2。
-    // EL2 只是 boot shim，所以三个位必须清零，让设备 IRQ 进入 EL1 外核。
-    //
-    // Pi5 UEFI 给的 HCR_EL2=0x88000000, 也就是 RW=1 且 TGE=1。
-    // 如果保留 TGE, eret 到 EL1 会触发 EC=0x0e Illegal Execution state。
-    let new_hcr = (old_hcr | (1u64 << 31))
-        & !((1u64 << 27) | (1u64 << 20) | (1u64 << 5) | (1u64 << 4) | (1u64 << 3));
-    msr!("hcr_el2", new_hcr);
-    // 允许EL1读取physical counter并使用CNTP_*定时器。时间片抢占由
-    // EL1负责，不能让这些访问继续trap回仅用于启动的EL2 shim。
-    msr!("cnthctl_el2", mrs!("cnthctl_el2") | 0b11);
-    uart::puts("[exo] new HCR_EL2=");
-    uart::hex(new_hcr);
-    uart::puts("\r\n");
-
-    // bring-up 阶段不要强制关闭 EL1 MMU。
-    //
-    // UEFI 环境下 entry_pc 是当前代码地址; 真机上它不一定能在 EL1 MMU-off
-    // 状态下直接取指。先继承固件提供的 EL1 控制状态, 验证能否进入 EL1
-    // trampoline。等 EL1 能稳定打印后, 再由 EL1 建自己的 stage-1 页表接管。
-    //
-    // 只清 alignment/stack alignment 检查, 避免早期 Rust 栈访问被严格对齐规则打断。
-    msr!(
-        "sctlr_el1",
-        old_sctlr_el1 & !((1u64 << 1) | (1u64 << 3) | (1u64 << 4))
-    );
-
-    // 原设计: EL1 初始先关 MMU, 同时清掉固件可能留下的 alignment/stack alignment 检查。
-    //
-    // M  = bit0: stage-1 MMU enable
-    // A  = bit1: 普通对齐检查
-    // SA = bit3: EL1 SP 对齐检查
-    // SA0= bit4: EL0 SP 对齐检查
-    unsafe {
-        core::arch::asm!("isb", options(nomem, nostack));
-    }
-    msr!("elr_el2", entry_pc);
-    let spsr_el2 = 0x3c5u64;
-    msr!("spsr_el2", spsr_el2);
-    msr!("sp_el1", stack_top);
-    msr!("sp_el0", stack_top);
-
-    uart::puts("[exo] eret to EL1 kernel (PC=");
-    uart::hex(entry_pc);
-    uart::puts(", SP=");
-    uart::hex(stack_top);
-    uart::puts(", BootInfo=");
-    uart::hex(boot_info_ptr);
-    uart::puts(", next=");
-    uart::hex(next_pc);
-    uart::puts(", SPSR_EL2=");
-    uart::hex(spsr_el2);
-    uart::puts(")\r\n");
-
-    unsafe {
-        core::arch::asm!(
-            "mov x0, {boot_info}",
-            "mov x1, {next}",
-            "eret",
-            boot_info = in(reg) boot_info_ptr,
-            next = in(reg) next_pc,
-            options(noreturn)
-        );
-    }
-}
-
-/// 固件已经在EL1运行时，切换到外核自有栈并直接进入EL1主入口。
-///
-/// 这条路径用于不提供嵌套EL2的macOS HVF。它不执行`eret`，也不访问任何
-/// EL2寄存器；目标入口会自行安装VBAR和新的stage-1页表。`BootInfo`位于
-/// EBS后仍保留的loader memory中，并在新页表建立前保持identity可访问。
-pub fn enter_el1_direct(entry_pc: u64, _stack_top: u64, boot_info_ptr: u64) -> ! {
-    // 与EL2降级路径保持相同的EL1执行前提：关闭固件可能留下的普通/栈
-    // 严格对齐检查，并允许Kernel和后续EL0使用FP/SIMD。页表和cache状态
-    // 暂时继承UEFI，el1_main随后会安装外核自己的stage-1。
-    msr!(
-        "sctlr_el1",
-        mrs!("sctlr_el1") & !((1u64 << 1) | (1u64 << 3) | (1u64 << 4))
-    );
-    msr!("cpacr_el1", mrs!("cpacr_el1") | (3u64 << 20));
-    unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
-    // 这里暂时沿用UEFI loader stack。固件已经用Normal属性映射该栈，且其
-    // LoaderData页不会进入BootInfo的Conventional空闲范围。直接切到EFI
-    // image内的静态栈会继承固件对image section的特殊页属性，HVF下可能让
-    // LLVM生成的非对齐128位栈访问触发Alignment fault。
-    unsafe {
-        core::arch::asm!(
-            "br x9",
-            in("x0") boot_info_ptr,
-            in("x9") entry_pc,
-            options(noreturn)
-        );
-    }
-}
-
 /// EL1 外核进入 EL0 libOS。
+#[inline(never)]
+#[allow(named_asm_labels)] // 只生成一份入口，供 QEMU 在实际 eret 指令处断下。
 pub fn enter_el0(entry_pc: u64, stack_top: u64, arg0: u64) -> ! {
     // 允许 EL0 读取虚拟计数器 CNTVCT_EL0，供无 syscall 的短延时/超时使用。
     msr!("cntkctl_el1", mrs!("cntkctl_el1") | (1u64 << 1));
-    // CrabUSB 的 dma-api 会在 EL0 读取 CTR_EL0，并执行 DC IVAC/CIVAC
-    // 计算和维护 cache line。UCT=1 的语义是 trap CTR_EL0，因此必须清零；
-    // UCI=1 才是允许 EL0 执行 cache maintenance。二者都不增加物理映射权限。
+    // UCT=0 使 EL0 直接读取 CTR_EL0 时陷入 EL1。UCI=1 允许特定用户态缓存维护指令，
+    // 两者均不授予额外的物理内存访问权限。
     let sctlr = (mrs!("sctlr_el1") & !(1u64 << 15)) | (1u64 << 26);
     msr!("sctlr_el1", sctlr);
     unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
@@ -193,7 +80,12 @@ pub fn enter_el0(entry_pc: u64, stack_top: u64, arg0: u64) -> ! {
 
     unsafe {
         core::arch::asm!(
+            "msr tpidr_el0, xzr",
+            "msr fpcr, xzr",
+            "msr fpsr, xzr",
             "mov x0, {arg0}",
+            ".global el0_eret",
+            "el0_eret:",
             "eret",
             arg0 = in(reg) arg0,
             options(noreturn)
@@ -217,7 +109,7 @@ pub extern "C" fn el2_sync_handler(arg0: u64) {
         uart::hex(arg0);
         uart::puts(" ***\r\n");
         // AArch64 HVC 进入 EL2 时, ELR_EL2 已经指向 HVC 后的下一条指令。
-        // 不能再 +4, 否则会跳过 trampoline 中紧随其后的调试指令。
+        // 不能再加 4，否则会跳过调用者的下一条指令。
         msr!("elr_el2", elr);
         return;
     }
@@ -499,7 +391,7 @@ fn sys_map_mmio(paddr: u64, size: u64, user_va: u64) -> u64 {
     }
 
     let pages = size_rounded / 4096;
-    // 防止覆盖ELF、heap、stack、BootInfo、只读DTB或已有设备映射。
+    // 防止覆盖ELF、heap、stack、UserBootInfo 及只读扩展区或已有设备映射。
     if !crate::task::range_available(user_va, pages) {
         return 5;
     }
@@ -557,9 +449,10 @@ fn sys_dma_alloc(size: u64, alignment: u64, user_va: u64) -> u64 {
     if !crate::task::range_available(user_va, pages) {
         return u64::MAX;
     }
-    let align_pages = ((alignment + 4095) / 4096).max(1);
+    // DMA 的对齐参数以字节计，物理页分配器按页数的指数接收对齐要求。
+    let align_pages = alignment.max(exo_abi::PAGE_SIZE) / exo_abi::PAGE_SIZE;
     // 物理分配器返回连续PA。EL0不能指定PA，因此不能借DMA接口映射任意内存。
-    let Some(pa) = crate::mem::alloc_pages_aligned(pages, align_pages.next_power_of_two()) else {
+    let Some(pa) = crate::mem::alloc_pages_aligned(pages, align_pages.trailing_zeros()) else {
         return u64::MAX;
     };
     // 清零避免把上一个所有者的数据泄露给当前libOS或设备。

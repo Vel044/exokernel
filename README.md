@@ -103,15 +103,16 @@ python3 scripts/test_dtb_handoff.py --cases system \
 
 当前 UART 使用 PL011 库；xHCI 使用 CrabUSB；virtio-blk 使用 virtio-drivers；ext4 读取使用 ext4-view。USB 串口和 UVC 位于 xHCI 之上，ext4 位于块设备之上，不能把这些层当成同一种驱动迁移对象。
 
-## DTB 与设备发现（ABI v13）
+## ARM64 启动与设备发现（ABI v14）
 
-完整 DTB 只读交给 libOS，EL0 在 `libos/src/drivers/dtb.rs` 解析设备，生成
-`drivers/platform.rs::DeviceInfo`。`UserBootInfo` 只传 DTB VA、有效长度和 CPU 数。
-内核不解析设备树节点；启动所需 GIC/Timer/CPU、诊断 UART 及初始设备授权由
-`kernel/src/resource/resources.rs` 的 QEMU/Pi5 配置提供。设备树可见性不代表
-访问授权，`MAP_MMIO` 和 `IRQ_BIND` 仍检查权限。新板卡/拓扑变化要更新平台配置。
-详情见 [启动交接与内存说明](docs/Stack和Heap和Userbootinfo.md#2当前的userbootinfo)。
-已有 UserBootInfo SVG/PPT 为 v12 讲解材料，设备字段图与当前 ABI 不同。
+UEFI 退出启动服务后，`primary_entry` 用 `x21` 保存 DTB 物理地址。
+从 EL2 启动时，首次 `eret` 将启动模式放在 `x0`，返回 EL1 执行 `mov x20, x0`。
+EL1 开启临时恒等映射，读取 `/chosen` 中的 EFI 内存图信息，再建立正式页表。
+
+EL1 把只读 `UserBootInfo` 的用户地址交给 libOS。完整 DTB 副本位于下一页的
+16 字节扩展头之后，EL0 在 `libos/src/drivers/dtb.rs` 解析设备。
+启动平台与授权仍由 `kernel/src/resource/resources.rs` 指定。UART 的用户虚拟地址
+已改为 `0x4041_0000`，v13 镜像需要重新构建。详见[启动协议与复现实验](docs/ARM64启动协议.md)。
 
 ## 手动构建与串口交互（macOS）
 

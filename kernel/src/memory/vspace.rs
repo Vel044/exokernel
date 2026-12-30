@@ -7,6 +7,7 @@
 //! 本模块同时保存 Mapping 表。MMIO、DMA 和普通 Frame 仍然是三种不同资源：
 //! 这里仅管理普通、可缓存的 Frame 映射，设备和 DMA 继续走各自的系统调用。
 
+use super::identity;
 use crate::{frame, mmu};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,11 +86,6 @@ static MAP_OPERATION_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::ne
 static CURRENT_VSPACES: [AtomicU64; exo_abi::MAX_CPUS] =
     [const { AtomicU64::new(0) }; exo_abi::MAX_CPUS];
 
-// 新建 VSpace 需要保留 EL1 设备映射。它们不是用户授权资源，只是让切换页表
-// 后 Kernel 仍能访问自己的 UART/GIC；EL0 不会拿到这些地址的映射权限。
-static DEVICE_BLOCKS: crate::sync::SpinLock<([u64; 3], usize)> =
-    crate::sync::SpinLock::new(([0; 3], 0));
-
 fn next_generation(generation: u32) -> u32 {
     if generation >= MAX_GENERATION {
         1
@@ -124,19 +120,8 @@ fn decode_mapping(handle: u64) -> Option<(usize, u32)> {
     Some((raw_slot as usize - 1, generation))
 }
 
-/// 登记启动页表为句柄1，并把 Kernel 需要的设备块复制给后续 VSpace。
-pub fn initialize(initial_root: u64, uart_pa: u64, gicd_pa: u64, gicc_pa: u64) {
-    let mut blocks = [0u64; 3];
-    let mut count = 0usize;
-    for pa in [uart_pa, gicd_pa, gicc_pa] {
-        let block = pa & !0x1f_ffff;
-        if block != 0 && !blocks[..count].contains(&block) {
-            blocks[count] = block;
-            count += 1;
-        }
-    }
-    *DEVICE_BLOCKS.lock() = (blocks, count);
-
+/// 登记启动页表为句柄 1。
+pub fn initialize(initial_root: u64) {
     let mut spaces = VSPACES.lock();
     spaces[0] = VSpaceEntry {
         generation: spaces[0].generation,
@@ -210,24 +195,14 @@ pub fn create(owner: u32) -> u64 {
         VSPACES.lock()[slot].state = VSPACE_FREE;
         return exo_abi::SYS_ERR_NO_MEMORY;
     };
-    // 用户窗口被跳过，保证新地址空间不会继承创建者的代码、heap、MMIO。
-    // 运行时创建不能使用启动阶段会panic的map_range_2m，因此这里逐个使用
-    // 可失败的block映射；任意一级页表分配失败都释放这棵私有页表树。
-    let mut va = 0u64;
-    let end = 0x1_8000_0000u64;
-    while va < end {
-        if !(va >= exo_abi::USER_BASE && va < exo_abi::USER_WINDOW_END)
-            && !mmu::try_map_block_2m(root, va, va, mmu::MMU_KERNEL)
-        {
-            mmu::destroy_table(root);
-            VSPACES.lock()[slot].state = VSPACE_FREE;
-            return exo_abi::SYS_ERR_NO_MEMORY;
-        }
-        va += 0x20_0000;
-    }
-    let (blocks, count) = *DEVICE_BLOCKS.lock();
-    for block in blocks[..count].iter().copied() {
-        mmu::map_block_2m(root, block, block, mmu::MMU_DEV);
+    // 只填充启动时记录的 EL1 映射，每个地址空间有自己的页表页。
+    if let Err(error) = identity::populate(root) {
+        mmu::destroy_table(root);
+        VSPACES.lock()[slot].state = VSPACE_FREE;
+        return match error {
+            mmu::MapError::Conflict => exo_abi::SYS_ERR_INVALID,
+            mmu::MapError::NoMemory => exo_abi::SYS_ERR_NO_MEMORY,
+        };
     }
     mmu::flush_el1_tlb();
 
@@ -475,6 +450,14 @@ fn map_frame_inner(
     let Ok((root, _)) = resolve_for_owner(owner, target_vspace) else {
         return exo_abi::SYS_ERR_NOT_FOUND;
     };
+    // SYS_FRAME_MAP_TO 可选择整个用户窗口。只有初始 VSpace（槽 0）预留完整
+    // 启动区域，子进程仍使用独立布局。上面的窗口检查已排除长度和地址溢出。
+    if matches!(decode_handle(target_vspace), Some((0, _)))
+        && va < exo_abi::USER_BOOT_INFO_END
+        && va + pages * exo_abi::PAGE_SIZE > exo_abi::USER_BOOT_INFO_VA
+    {
+        return exo_abi::SYS_ERR_CONFLICT;
+    }
 
     // W^X检查、VA冲突检查和槽位保留在同一锁临界区内，防止并发调用制造
     // 同一 Frame 的 RW/RX别名或重复占用同一个 MappingHandle。

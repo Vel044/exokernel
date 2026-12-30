@@ -256,17 +256,8 @@ __restore_el0_frame:
 );
 
 extern "C" {
-    pub static vector_table_el2: u8;
     pub static vector_table_el1: u8;
     fn enter_el0_frame(frame: *mut crate::trap::TrapFrame) -> !;
-}
-
-pub fn install_el2() -> u64 {
-    let vbar = unsafe { &vector_table_el2 as *const u8 as u64 };
-    unsafe {
-        core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nomem, nostack));
-    }
-    vbar
 }
 
 pub fn install_el1() -> u64 {
@@ -275,14 +266,6 @@ pub fn install_el1() -> u64 {
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nomem, nostack));
     }
     vbar
-}
-
-/// 从 EL2 预装 EL1 的 VBAR。
-///
-/// 用于调试 EL2->EL1 eret: 如果 EL1 第一条指令附近就异常,
-/// 还没跑到 kmain::el1_main() 里的 install_el1(), 也能进入同一套 EL1 handler。
-pub fn install_el1_from_el2() -> u64 {
-    install_el1()
 }
 
 /// 从EL1调度器直接恢复一个保存的EL0线程上下文。

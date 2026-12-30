@@ -5,14 +5,16 @@ edition = "2021"
 
 [[bin]]
 name = "BOOTAA64"
-path = "src/main.rs"
+path = "src/efi_entry.rs"
 
 [dependencies]
-uefi = { version = "0.33", default-features = false, features = ["panic_handler"] }
+uefi = { version = "0.33", default-features = false }
+uefi-raw = "0.9"
 exo-abi = { path = "../abi" }
 
 [features]
 default = ["qemu"]
 qemu = []
 qemu-liteeth = ["qemu"]
+boot-memory-lab = ["qemu"]
 pi5  = []

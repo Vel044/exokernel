@@ -101,15 +101,16 @@
 | 2 · `SYS_PUTS`<br>经内核输出调试字符串 | `string_VA, length_bytes` | 正常返回 0 | EL1 逐字节读取用户 VA 并写 UART。当前实现直接解引用，没有在此函数中做完整用户缓冲区检查；使用有效地址。libOS 接管 UART 后 puts 通常直接在 EL0 输出。 |
 | 5 · `SYS_EXIT`<br>结束当前 EL0 任务    | `exit_code`               | 不返回     | 进入 task::exit_current：停止其他 CPU 上的共享任务执行，清理 IRQ、线程、IPC、映射等资源并结束运行；不是单个用户进程的 POSIX exit。                   |
 
-## BootInfo v13：设备发现与授权
+## UserBootInfo v14：设备发现与授权
 
-本次内核修改没有新增、删除或重编号系统调用，37 项 syscall 的参数布局保持不变；变化发生在启动结构和设备发现职责。
+本次启动交接修改没有新增、删除或重编号系统调用；变化发生在启动结构和设备树交接。
 
-- `UserBootInfo` 只传 `magic/version/size`、完整 DTB 的 `dtb_va/dtb_size` 和实际上线的 `cpu_count`，不再含 uart/xhci/pci 等设备字段。
-- UEFI 启动层仅检查 DTB 容器魔数和长度、复制并保留交接页；EL1 在 `USER_DTB_VA = 0x4100_0000` 建立只读、不可执行映射，窗口上限 2 MiB。它不是通过 syscall 获取的。
-- libOS 初始化 heap 后在 `drivers/dtb.rs` 解析完整 DTB，生成 `drivers/platform.rs::DeviceInfo`，驱动从 `DeviceInfo.uart/xhci/pci/virtio_mmio` 取得设备描述。
+- `UserBootInfo` 主信息页包含 `magic/version/size`、`cpu_count` 和 `extraLen`，不包含 uart/xhci/pci 等设备字段。
+- `USER_BOOT_INFO_VA = 0x4020_0000` 指向只读主信息页；下一页 `USER_BOOT_INFO_EXTRA_VA = 0x4020_1000` 放置 16 字节 FDT 扩展块头，随后是完整 DTB。DTB 上限为 2 MiB，块头和 DTB 均通过只读、不可执行映射交给 EL0，不经过 syscall。
+- UEFI 启动层校验并生成设备树，在 `/chosen` 写入 UEFI 系统表与最终内存图元数据；描述符数组保留在树外。EL1 读取交接信息并将 DTB 复制到初始任务扩展区。
+- libOS 校验主信息页和 FDT 扩展后，在 `drivers/dtb.rs` 解析完整 DTB，生成 `drivers/platform.rs::DeviceInfo`，驱动从 `DeviceInfo.uart/xhci/pci/virtio_mmio` 取得设备描述。
 - 内核启动所需 GIC/Timer/CPU 及初始 MMIO/IRQ 授权来自 `kernel/src/resource/resources.rs` 的 QEMU/Pi5 平台配置。看见 DTB 中的地址和 INTID 不等于取得访问权限，`MAP_MMIO` / `IRQ_BIND` 仍校验 grant。
-- clocks/reset/pinctrl 等属性现在可由用户态继续查询，但当前 DeviceInfo 和兼容层尚未自动实现这些资源的控制。详见 [启动交接说明](Stack和Heap和Userbootinfo.md#2当前的userbootinfo)。
+- clocks/reset/pinctrl 等属性现在可由用户态继续查询，但当前 DeviceInfo 和兼容层尚未自动实现这些资源的控制。当前启动交接详见 [ARM64 启动协议](ARM64启动协议.md)。
 
 ## 容易混淆的边界
 
